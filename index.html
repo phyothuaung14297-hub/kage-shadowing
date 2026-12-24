@@ -13,12 +13,34 @@ function createClips(duration,position=0){
  const count=Math.ceil(duration/clipLength);if(count>15000){status('ဒီ Video ရှည်လွန်းပါတယ်။','error');return false}
  mode='clips';cues=Array.from({length:count},(_,i)=>({start:i*clipLength,end:Math.min(duration,(i+1)*clipLength),text:''}));active=Math.max(0,Math.min(cues.length-1,Math.floor(position/clipLength)));render();return true
 }
-function readyStatus(){if(mode==='captions')status('AI Japanese + မြန်မာ · ပထမ ၅ မိနစ် · အချိန်နှင့်စာသား ခန့်မှန်းချက်ပါ','ready');else if(mode==='clips')status('Clip mode · YouTube CC ကိုကြည့်ပြီး '+clipLength+' စက္ကန့်စီ လိုက်ပြောပါ။ စာကြောင်းအလိုက် transcript မရပါ။','ready')}
+function readyStatus(){if(mode==='captions')status('AI Japanese + မြန်မာ · အချိန်နှင့်စာသား ခန့်မှန်းချက်ပါ','ready');else if(mode==='clips')status('Clip mode · YouTube CC ကိုကြည့်ပြီး '+clipLength+' စက္ကန့်စီ လိုက်ပြောပါ။ စာကြောင်းအလိုက် transcript မရပါ။','ready')}
 async function start(v){const r=++run;id=v;mode='pending';captionReason='';cues=[];active=-1;playerReady=false;playing=false;busy=true;holdUntil=0;lastCount=0;buttons();if(player){try{player.destroy()}catch{}player=null}$('video').innerHTML='<div id="mount"></div>';$('title').textContent='YouTube';render();status('YouTube video ပြင်ဆင်နေပါတယ်…');
 let received=null,failed=false,started=false;
 function apply(){if(r!==run||!playerReady||failed)return;const duration=player.getDuration();if(mode==='captions')return;if(received?.mode==='captions'&&received.cues?.length){if(!(duration>0)){status('YouTube Player မှာ ▶ Play ကို တစ်ချက်နှိပ်ပါ။');return}const current=player.getCurrentTime();mode='captions';cues=received.cues.filter(c=>c.start<duration).map(c=>({...c,end:Math.min(c.end,duration)}));if(!cues.length){mode='pending';status('Video timing နှင့် AI စာသား မကိုက်ညီပါ။','error');return}active=Math.max(0,cues.findIndex(c=>current<c.end));render();readyStatus();if(!started){started=true;select(active,true)}return}if(received?.mode==='error'){status('AI စာကြောင်း မရပါ။ '+(received.error||'API error'),'error');return}if(!received){status('AI က Japanese စာကြောင်းနဲ့ မြန်မာဘာသာပြန် ပြင်ဆင်နေပါတယ်…');return}}
 youtube().then(()=>{if(r!==run)return;player=new YT.Player('mount',{videoId:v,playerVars:{playsinline:1,rel:0,cc_load_policy:1,cc_lang_pref:'ja',hl:'ja',origin:location.origin},events:{onReady:()=>{if(r!==run)return;playerReady=true;$('title').textContent=player.getVideoData()?.title||'YouTube';try{player.setPlaybackRate(+$('speed').value)}catch{};apply();let tries=0;const check=setInterval(()=>{if(r!==run||failed||started||++tries>80){clearInterval(check);if(r===run&&!started&&!failed&&!playerReady)status('Video အဆင်သင့်မဖြစ်သေးပါ။ YouTube Player ကိုနှိပ်ပါ။','error');return}apply()},250)},onStateChange:e=>{if(r!==run)return;playing=e.data===1;if(playing&&mode==='pending')apply();buttons()},onAutoplayBlocked:()=>{if(r===run)status('YouTube Player မှာ ▶ Play ကို တစ်ချက်နှိပ်ပါ။','ready')},onError:()=>{if(r===run){failed=true;status('ဒီ Video ကို YouTube က Website မှာ ဖွင့်ခွင့် မပြုပါ။','error')}}}})}).catch(()=>{if(r===run){failed=true;status('YouTube Player မရပါ။ Internet connection စစ်ပါ။','error')}});
-try{const response=await fetch('/api/lesson?id='+encodeURIComponent(v),{signal:AbortSignal.timeout(110000),cache:'no-store'});received=await response.json();if(r!==run)return;if(!response.ok)throw Error('HTTP '+response.status);apply()}catch(e){if(r===run){received={mode:'error',error:e.message||'Connection failed'};apply()}}finally{if(r===run)busy=false}}
+try{
+// Wait for the player to report duration; never request segments beyond the video.
+for(let i=0;i<160&&r===run&&!failed&&!(playerReady&&player.getDuration()>0);i++)await new Promise(resolve=>setTimeout(resolve,250));
+if(r!==run||failed)return;
+const limit=Math.min(1800,Math.ceil(player.getDuration()||0));
+if(!limit)throw Error('Video duration unavailable');
+let accumulated=[];
+for(let from=0;from<limit;from+=300){
+ if(r!==run||failed)return;
+ const to=Math.min(from+300,limit);
+ status('AI စာကြောင်းပြင်ဆင်နေသည် · '+fmt(from)+' / '+fmt(limit)+' · '+accumulated.length+' lines');
+ const response=await fetch('/api/lesson?id='+encodeURIComponent(v)+'&start='+from+'&end='+to,{signal:AbortSignal.timeout(110000),cache:'no-store'});
+ const part=await response.json();if(r!==run)return;
+ if(!response.ok||part.mode!=='captions'||!part.cues?.length)throw Error(part.error||'AI segment unavailable');
+ if(part.segment_start!==from||part.segment_end!==to)throw Error('Server version or segment mismatch');
+ accumulated=accumulated.concat(part.cues.filter(c=>c.start>=from&&c.start<to&&c.end<=to+.1));
+ if(!accumulated.length)throw Error('No usable timestamped sentences');
+ if(mode!=='captions'){received={...part,cues:accumulated};apply()}else{cues=accumulated.filter(c=>c.start<player.getDuration()).map(c=>({...c,end:Math.min(c.end,player.getDuration())}));render()}
+ status('AI · '+fmt(to)+' / '+fmt(limit)+' · '+cues.length+' lines · ခန့်မှန်းစာသားနှင့် အချိန်','ready');
+}
+status('AI processing complete · '+fmt(limit)+' အထိ စစ်ဆေးပြီး · '+cues.length+' lines · ခန့်မှန်းစာသားနှင့် အချိန်','ready');
+}catch(e){if(r===run){if(cues.length)status('ရရှိပြီးသားစာကြောင်းများ အသုံးပြုနိုင်သည်။ ကျန်အပိုင်းမရပါ: '+e.message,'error');else{received={mode:'error',error:e.message||'Connection failed'};apply()}}}finally{if(r===run)busy=false}}
+
 $('clipLength').onchange=()=>{clipLength=+$('clipLength').value;if(mode==='clips'&&playerReady){createClips(player.getDuration(),player.getCurrentTime());select(active,playing);readyStatus()}};
 $('form').onsubmit=e=>{e.preventDefault();clearTimeout(pasteTimer);const v=parseId($('url').value);if(!v){status('YouTube link မှန်ကန်စွာ ထည့်ပါ။','error');return}if(busy&&id===v)return;start(v)};$('url').addEventListener('paste',()=>{clearTimeout(pasteTimer);pasteTimer=setTimeout(()=>{const v=parseId($('url').value);if(v&&!(busy&&id===v))start(v)},180)});
 $('prev').onclick=()=>select(active-1);$('next').onclick=()=>select(active+1);$('play').onclick=()=>{if(!playerReady||!cues.length)return;holdUntil=0;if(playing)player.pauseVideo();else if(active<0)select(0);else player.playVideo()};$('repeat').onclick=()=>{loop=!loop;buttons()};$('turn').onclick=()=>{turn=!turn;holdUntil=0;buttons()};$('speed').onchange=()=>{if(playerReady)player.setPlaybackRate(+$('speed').value)};for(const [name,change] of [['kana',()=>showKana=!showKana],['mm',()=>showMM=!showMM],['hide',()=>hidden=!hidden]])$(name).onclick=()=>{$(name).classList.toggle('on',change());render()};
