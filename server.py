@@ -1,4 +1,4 @@
-"""KAGE: YouTube-only best-effort native captions; no paid service or keys."""
+"""KAGE V4: bounded Gemini video lesson prototype; server-side key only."""
 import json, os, re, math, time, threading
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,18 +42,63 @@ def native(video_id):
         except Exception:pass
     return {'mode':'captions','cues':cues}
 
+import urllib.request, urllib.error
+from collections import deque
+REQUESTS=deque()
+MODEL='gemini-3.5-flash-lite'
+
+def clean_ai_cues(obj):
+    cues=[]
+    if not isinstance(obj,dict) or not isinstance(obj.get('cues'),list):raise ValueError('Invalid AI lesson')
+    for c in obj['cues']:
+        try:
+            a,b=float(c['start']),float(c['end']);t=c['text'].strip();mm=c['mm'].strip()
+            if math.isfinite(a) and math.isfinite(b) and 0<=a<b<=300.5 and t and mm and re.search(r'[\u3040-\u30ff\u3400-\u9fff]',t) and re.search(r'[\u1000-\u109f]',mm):cues.append({'start':a,'end':b,'text':t,'mm':mm})
+        except (TypeError,ValueError,KeyError,AttributeError):continue
+    cues.sort(key=lambda c:c['start'])
+    for i,c in enumerate(cues[:-1]):c['end']=min(c['end'],cues[i+1]['start'])
+    cues=[c for c in cues if c['end']-c['start']>=.1][:300]
+    if not cues:raise ValueError('No Japanese/Burmese lines returned')
+    try:
+        from pykakasi import kakasi
+        kks=kakasi()
+        for c in cues:c['ruby']=[{'text':x['orig'],'reading':x['hira']} for x in kks.convert(c['text'])]
+    except ImportError:pass
+    return cues
+
+def ai_lesson(video_id):
+    key=os.getenv('GEMINI_API_KEY','').strip()
+    if not key:raise ValueError('AI key not configured')
+    now=time.monotonic()
+    with LOCK:
+        while REQUESTS and REQUESTS[0]<now-86400:REQUESTS.popleft()
+        if len(REQUESTS)>=5:raise ValueError('Daily demo limit reached')
+        REQUESTS.append(now)
+    prompt=('For Japanese language shadowing, analyze only the provided video. For the first 5 minutes, transcribe audible Japanese in short natural sentences with absolute start and end times in decimal seconds, and translate each sentence faithfully into Burmese (Myanmar). Do not invent speech, timing or translations. Omit unclear speech. If no access or no Japanese return an empty cues array. Return JSON only.')
+    schema={'type':'OBJECT','properties':{'cues':{'type':'ARRAY','items':{'type':'OBJECT','properties':{'start':{'type':'NUMBER'},'end':{'type':'NUMBER'},'text':{'type':'STRING'},'mm':{'type':'STRING'}},'required':['start','end','text','mm']}}},'required':['cues']}
+    data={'contents':[{'parts':[{'fileData':{'fileUri':'https://www.youtube.com/watch?v='+video_id}},{'text':prompt}]}],'generationConfig':{'temperature':0,'maxOutputTokens':16384,'responseMimeType':'application/json','responseSchema':schema}}
+    req=urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models/'+MODEL+':generateContent',data=json.dumps(data).encode(),headers={'x-goog-api-key':key,'Content-Type':'application/json'},method='POST')
+    try:
+        with urllib.request.urlopen(req,timeout=90) as f:out=json.load(f)
+    except urllib.error.HTTPError as e:raise ValueError('Gemini HTTP '+str(e.code)) from None
+    candidate=(out.get('candidates') or [{}])[0]
+    if candidate.get('finishReason')!='STOP':raise ValueError('Incomplete AI output')
+    obj=json.loads(''.join(p.get('text','') for p in candidate.get('content',{}).get('parts',[]) if not p.get('thought')))
+    return {'mode':'captions','source':'gemini','approximate':True,'coverage_seconds':300,'cues':clean_ai_cues(obj)}
+
+
 def lesson(video_id):
     if not ID.fullmatch(video_id):return 400,{'mode':'error','error':'Invalid YouTube ID'}
     # Optional operator switch: only use where caption extraction is authorized.
-    if os.getenv('ENABLE_NATIVE_CAPTIONS','0')!='1':return 200,{'mode':'clips','reason':'Native caption extraction not configured'}
+    if not os.getenv('GEMINI_API_KEY'):return 200,{'mode':'error','error':'AI service not configured'}
     with LOCK:
         cached=CACHE.get(video_id)
         if cached and cached[0]>time.monotonic():return 200,cached[1]
     if not SLOT.acquire(blocking=False):return 200,{'mode':'clips','reason':'Caption service busy'}
     try:
-        try: result=native(video_id)
+        try: result=ai_lesson(video_id)
         except Exception as e:
-            result={'mode':'clips','reason':'Japanese captions unavailable','code':type(e).__name__}
+            result={'mode':'error','error':str(e) if isinstance(e,ValueError) and str(e).startswith(('Gemini HTTP ','Daily demo','No Japanese','Incomplete AI','AI key','Invalid AI')) else 'AI lesson unavailable','code':type(e).__name__}
             print('Caption unavailable:',type(e).__name__,flush=True)
         with LOCK:
             if len(CACHE)>=64:CACHE.pop(next(iter(CACHE)))
@@ -68,7 +113,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u=urlparse(self.path)
         if u.path in ('/','/index.html'):self.respond(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
-        elif u.path=='/api/health':self.j(200,{'ok':True,'native_caption_extraction':os.getenv('ENABLE_NATIVE_CAPTIONS','0')=='1'})
+        elif u.path=='/api/health':self.j(200,{'ok':True,'version':4,'gemini_configured':bool(os.getenv('GEMINI_API_KEY'))})
         elif u.path=='/api/lesson':self.j(*lesson(parse_qs(u.query).get('id',[''])[0]))
         else:self.j(404,{'error':'Not found'})
 if __name__=='__main__':ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8765'))),Handler).serve_forever()
