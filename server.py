@@ -1,72 +1,74 @@
-"""KAGE local application. Run: python server.py"""
-import os, json, re, html, urllib.request, urllib.error
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+"""KAGE: YouTube-only best-effort native captions; no paid service or keys."""
+import json, os, re, math, time, threading
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs, urlencode
-ROOT = Path(__file__).resolve().parent
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+ROOT=Path(__file__).resolve().parent
+ID=re.compile(r'[A-Za-z0-9_-]{11}\Z')
+CACHE={}; LOCK=threading.Lock(); SLOT=threading.BoundedSemaphore(2)
 
-def add_reading(cues):
-    try:
-        import pykakasi
-        kks = pykakasi.kakasi()
-        for cue in cues:
-            cue['ruby'] = [{'text': part['orig'], 'reading': part['hira']} for part in kks.convert(cue['text'])]
-    except ImportError:
-        pass
-    return cues
+def normalize(items):
+    cues=[]
+    for x in items:
+        try:
+            a=float(x.start); b=a+float(x.duration); text=' '.join(x.text.split())
+        except (ValueError,TypeError,AttributeError): continue
+        if math.isfinite(a) and math.isfinite(b) and a>=0 and b>a and text:
+            cues.append({'start':round(a,3),'end':round(b,3),'text':text})
+    cues.sort(key=lambda x:x['start'])
+    for i,c in enumerate(cues[:-1]):
+        if cues[i+1]['start']>c['start']:c['end']=min(c['end'],cues[i+1]['start'])
+    return [c for c in cues if c['end']-c['start']>=.1][:3000]
 
-def transcript(video_id):
+def native(video_id):
+    # Only request captions that are available and permitted; never bypass access restrictions.
     from youtube_transcript_api import YouTubeTranscriptApi
-    result = YouTubeTranscriptApi().fetch(video_id, languages=['ja','ja-JP'])
-    cues = [{'start': float(x.start), 'end': float(x.start+x.duration), 'text': x.text} for x in result if x.duration > 0 and x.text.strip()]
-    return {'language': result.language_code, 'cues': add_reading(cues)}
-
-def translate(texts):
-    if os.getenv('ENABLE_PUBLIC_TRANSLATION','0') != '1':
-        raise ValueError('Public translation is disabled until the operator configures a quota-protected API.')
-    key = os.environ.get('GOOGLE_TRANSLATE_API_KEY')
-    if not key:
-        raise ValueError('Set GOOGLE_TRANSLATE_API_KEY on your local server to enable translation.')
-    url = 'https://translation.googleapis.com/language/translate/v2?' + urlencode({'key':key})
-    body = json.dumps({'q':texts,'source':'ja','target':'my','format':'text'},ensure_ascii=False).encode()
-    req = urllib.request.Request(url, data=body, headers={'Content-Type':'application/json'}, method='POST')
+    track=YouTubeTranscriptApi().list(video_id).find_transcript(['ja','ja-JP'])
+    cues=normalize(track.fetch())
+    if not cues:raise ValueError('No timestamped Japanese captions')
     try:
-        with urllib.request.urlopen(req,timeout=35) as response:
-            result=json.load(response)
-    except urllib.error.HTTPError as e:
-        raise ValueError('Google Translate API returned HTTP '+str(e.code)) from None
-    return [html.unescape(t['translatedText']) for t in result['data']['translations']]
+        from pykakasi import kakasi
+        kks=kakasi()
+        for c in cues:c['ruby']=[{'text':x['orig'],'reading':x['hira']} for x in kks.convert(c['text'])]
+    except Exception:pass
+    # Use YouTube-provided translation only, if the track offers it. Match timestamps, not indices.
+    if track.is_translatable and any(x.get('language_code')=='my' for x in track.translation_languages):
+        try:
+            translated=normalize(track.translate('my').fetch())
+            by_time={round(x['start'],2):x['text'] for x in translated}
+            for c in cues:
+                mm=by_time.get(round(c['start'],2))
+                if mm:c['mm']=mm
+        except Exception:pass
+    return {'mode':'captions','cues':cues}
+
+def lesson(video_id):
+    if not ID.fullmatch(video_id):return 400,{'mode':'error','error':'Invalid YouTube ID'}
+    # Optional operator switch: only use where caption extraction is authorized.
+    if os.getenv('ENABLE_NATIVE_CAPTIONS','0')!='1':return 200,{'mode':'clips','reason':'Native caption extraction not configured'}
+    with LOCK:
+        cached=CACHE.get(video_id)
+        if cached and cached[0]>time.monotonic():return 200,cached[1]
+    if not SLOT.acquire(blocking=False):return 200,{'mode':'clips','reason':'Caption service busy'}
+    try:
+        try: result=native(video_id)
+        except Exception as e:
+            result={'mode':'clips','reason':'Japanese captions unavailable','code':type(e).__name__}
+            print('Caption unavailable:',type(e).__name__,flush=True)
+        with LOCK:
+            if len(CACHE)>=64:CACHE.pop(next(iter(CACHE)))
+            CACHE[video_id]=(time.monotonic()+(1800 if result['mode']=='captions' else 120),result)
+        return 200,result
+    finally:SLOT.release()
 
 class Handler(BaseHTTPRequestHandler):
-    def json_response(self, data, status=200):
-        body=json.dumps(data,ensure_ascii=False).encode('utf-8')
-        self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body)
+    def respond(self,status,body,typ):
+        self.send_response(status);self.send_header('Content-Type',typ);self.send_header('Content-Length',str(len(body)));self.send_header('X-Content-Type-Options','nosniff');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body)
+    def j(self,status,data):self.respond(status,json.dumps(data,ensure_ascii=False).encode(),'application/json; charset=utf-8')
     def do_GET(self):
         u=urlparse(self.path)
-        if u.path in ('/','/index.html'):
-            body=(ROOT/'index.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8'); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body); return
-        if u.path=='/api/health':
-            self.json_response({'ok':True,'translation_configured':bool(os.environ.get('GOOGLE_TRANSLATE_API_KEY')) and os.getenv('ENABLE_PUBLIC_TRANSLATION','0') == '1'}); return
-        if u.path=='/api/transcript':
-            video_id=parse_qs(u.query).get('id',[''])[0]
-            if not re.fullmatch(r'[A-Za-z0-9_-]{11}',video_id): self.json_response({'error':'Invalid YouTube ID'},400); return
-            try: self.json_response(transcript(video_id))
-            except ImportError: self.json_response({'error':'Install requirements.txt to enable auto captions.'},503)
-            except Exception as e: self.json_response({'error':f'{type(e).__name__}: Japanese captions unavailable. Import a transcript manually.'},422)
-            return
-        self.json_response({'error':'Not found'},404)
-    def do_POST(self):
-        if self.path!='/api/translate': self.json_response({'error':'Not found'},404); return
-        try:
-            size=int(self.headers.get('Content-Length','0'))
-            if not 0<size<=100000: raise ValueError('Invalid request size')
-            texts=json.loads(self.rfile.read(size)).get('texts')
-            if not isinstance(texts,list) or not 0<len(texts)<=40 or any(not isinstance(x,str) or not 0<len(x)<=4000 for x in texts): raise ValueError('Invalid translation batch')
-            self.json_response({'translations':translate(texts)})
-        except ValueError as e: self.json_response({'error':str(e)},400)
-        except Exception as e: self.json_response({'error':'Translation service unavailable ('+type(e).__name__+').'},502)
-
-if __name__=='__main__':
-    port=int(os.getenv('PORT','8765'))
-    print(f'KAGE is running at http://localhost:{port}',flush=True)
-    ThreadingHTTPServer((os.getenv('HOST','0.0.0.0'),port),Handler).serve_forever()
+        if u.path in ('/','/index.html'):self.respond(200,(ROOT/'index.html').read_bytes(),'text/html; charset=utf-8')
+        elif u.path=='/api/health':self.j(200,{'ok':True,'native_caption_extraction':os.getenv('ENABLE_NATIVE_CAPTIONS','0')=='1'})
+        elif u.path=='/api/lesson':self.j(*lesson(parse_qs(u.query).get('id',[''])[0]))
+        else:self.j(404,{'error':'Not found'})
+if __name__=='__main__':ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8765'))),Handler).serve_forever()
