@@ -1,2 +1,4 @@
-# kage-shadowing
-Japanese Shadowing Lab
+# KAGE public hosting package
+Upload these files at the root of a Git repository. On Render create a Python Web Service from that repository or use render.yaml as a Blueprint. Build: `pip install -r requirements.txt`; start: `python server.py`; health: `/api/health`. Render provides PORT and HTTPS. A public URL is assigned only after a successful deployment.
+
+The subtitle library may be blocked by YouTube on cloud IPs; the manual SRT/VTT/text import remains available. YouTube embedding restrictions also apply. Automatic translation is disabled by default to prevent public use of a paid API without spending controls. Before enabling it, configure a dedicated quota-restricted Google Translation API key and appropriate rate limits. Do not commit secrets to Git. This is a prototype, not a load-tested production service. Browser storage is per device; no shared accounts or synchronized data are configured.
